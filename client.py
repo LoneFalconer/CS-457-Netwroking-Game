@@ -435,9 +435,9 @@ class TicTacToeClient:
                 # Piped input exhausted
                 break
             except KeyboardInterrupt:
-                # Ctrl+C -> graceful quit (3.2.4)
-                self._send_disconnect()
-                break
+                # Ctrl+C -> simulate abrupt disconnect for Sprint 5 reconnect
+                self._handle_abrupt_interrupt()
+                sys.exit(0)
 
             # If match ended while waiting for input, advance to menu
             if self._stop_event.is_set():
@@ -705,6 +705,20 @@ class TicTacToeClient:
         print("\n[INFO] Disconnected. Goodbye!")
         self._stop_event.set()
 
+    def _handle_abrupt_interrupt(self) -> None:
+        """Close socket abruptly on Ctrl+C without sending DISCONNECT."""
+        self._stop_event.set()
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        print(
+            "\n[DISCONNECTED] Connection interrupted. "
+            "Re-run with the same player name within 60s to resume."
+        )
+
     def _on_server_disconnect(self) -> None:
         """Called by the receiver thread when the server closes the connection."""
         if not self._stop_event.is_set():
@@ -820,7 +834,11 @@ def main() -> None:
 
     # --- Start the game client session ---
     client = TicTacToeClient(player_id, args.hostname, args.port, initial_sock=sock)
-    client.start_session()
+    try:
+        client.start_session()
+    except KeyboardInterrupt:
+        client._handle_abrupt_interrupt()
+        sys.exit(0)
 
 
 if __name__ == "__main__":
