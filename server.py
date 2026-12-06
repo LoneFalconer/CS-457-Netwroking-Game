@@ -21,11 +21,13 @@ import time
 # ---------------------------------------------------------------------------
 
 TURN_TIMEOUT_SECONDS = 60  # Maximum seconds a player has to submit a MOVE
+RECONNECT_GRACE_SECONDS = 60  # Grace period for a disconnected player to return
 
 # FSM states
 STATE_WAITING_FOR_PLAYERS = "WAITING_FOR_PLAYERS"
 STATE_GAME_START = "GAME_START"
 STATE_PLAYER_TURN = "PLAYER_TURN"
+STATE_TEMPORARILY_DISCONNECTED = "TEMPORARILY_DISCONNECTED"
 STATE_GAME_OVER = "GAME_OVER"
 STATE_CLEANUP = "CLEANUP"
 
@@ -76,6 +78,25 @@ def build_game_over(result: str) -> dict:
     result must be one of: 'WIN', 'LOSE', 'DRAW', 'WIN_FORFEIT', 'LOSE_FORFEIT'
     """
     return {"msg_type": "GAME_OVER", "result": result, "timestamp": _ts()}
+
+
+def build_opponent_disconnected(
+    player_id: str,
+    role: str,
+    grace_seconds: int,
+) -> dict:
+    """Build an OPPONENT_DISCONNECTED notice for the remaining connected player."""
+    return {
+        "msg_type": "OPPONENT_DISCONNECTED",
+        "player_id": player_id,
+        "role": role,
+        "grace_seconds": grace_seconds,
+        "message": (
+            f"Player '{player_id}' ({role}) disconnected. "
+            f"Waiting up to {grace_seconds}s for reconnection..."
+        ),
+        "timestamp": _ts(),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +218,14 @@ class TicTacToeServer:
         self.active_turn: str = "O"      # 'O' always starts first
         self.turn_start_time: float = 0.0  # Reset at the start of every turn
 
+        # Disconnected players held during the reconnect grace period:
+        # {player_id: {"role": str, "deadline": float}}
+        self.disconnected_players: dict[str, dict] = {}
+
+        # Server-side persistent scores keyed by player_id:
+        # {player_id: {"wins": int, "losses": int, "draws": int, "forfeits": int}}
+        self.scores: dict[str, dict[str, int]] = {}
+
     # ------------------------------------------------------------------
     # Startup
     # ------------------------------------------------------------------
@@ -248,6 +277,8 @@ class TicTacToeServer:
             # Check the 60-second turn timeout during PLAYER_TURN
             if self.state == STATE_PLAYER_TURN:
                 self._check_turn_timeout()
+            elif self.state == STATE_TEMPORARILY_DISCONNECTED:
+                self._check_disconnect_grace_timeout()
 
     # ------------------------------------------------------------------
     # Accept
@@ -282,7 +313,11 @@ class TicTacToeServer:
             data = sock.recv(4096)
         except (ConnectionResetError, BrokenPipeError, TimeoutError, OSError):
             # Abrupt disconnect (2.4.3)
-            print(f"[ERROR] Socket error on {sock.getpeername()!r} - treating as disconnect.")
+            try:
+                peer = repr(sock.getpeername())
+            except OSError:
+                peer = "<unknown>"
+            print(f"[ERROR] Socket error on {peer} - treating as disconnect.")
             self._handle_abrupt_disconnect(sock)
             return
 
@@ -357,6 +392,7 @@ class TicTacToeServer:
 
         if len(self.player_socks) == 0:
             # --- First player (O) ---
+            self._ensure_player_score(player_id)
             self.clients[sock]["player_id"] = player_id
             self.clients[sock]["role"] = "O"
             self.player_socks.append(sock)
@@ -365,6 +401,7 @@ class TicTacToeServer:
 
         elif len(self.player_socks) == 1:
             # --- Second player (X) -> start game ---
+            self._ensure_player_score(player_id)
             self.clients[sock]["player_id"] = player_id
             self.clients[sock]["role"] = "X"
             self.player_socks.append(sock)
@@ -491,7 +528,7 @@ class TicTacToeServer:
         player_id = self.clients[sock].get("player_id", "unknown")
         print(f"[CONNECT] DISCONNECT received from '{player_id}'.")
 
-        if self.state == STATE_PLAYER_TURN:
+        if self.state in (STATE_PLAYER_TURN, STATE_GAME_START, STATE_TEMPORARILY_DISCONNECTED):
             # Award the remaining player a forfeit win (2.4.2)
             self._forfeit_for_disconnect(sock)
         else:
@@ -504,39 +541,135 @@ class TicTacToeServer:
 
     def _handle_abrupt_disconnect(self, sock: socket.socket) -> None:
         """
-        Handle an abrupt disconnect (EOF or socket error) (2.4.3).
+        Handle an abrupt disconnect (EOF or socket error) (2.4.3 / Sprint 5).
 
-        Awards WIN_FORFEIT to the remaining player if a game is active;
-        cleans up the waiting client otherwise.
+        During an active match, preserves board/turn/scores in memory for
+        RECONNECT_GRACE_SECONDS instead of forfeiting immediately, and
+        notifies the remaining connected player.
         """
         if sock not in self.clients:
             return
 
-        if self.state == STATE_PLAYER_TURN:
-            self._forfeit_for_disconnect(sock)
+        active_states = (
+            STATE_PLAYER_TURN,
+            STATE_GAME_START,
+            STATE_TEMPORARILY_DISCONNECTED,
+        )
+        if self.state in active_states:
+            info = self.clients[sock]
+            player_id = info.get("player_id")
+            role = info.get("role")
+
+            # Close only the dropped socket and remove it from player_socks
+            self._remove_client(sock)
+
+            # If no connected players remain, clean up the abandoned match
+            if not self.player_socks:
+                print("[DISCONNECT] All players disconnected. Cleaning up match.")
+                self._cleanup()
+                return
+
+            if player_id and role:
+                deadline = time.time() + RECONNECT_GRACE_SECONDS
+                self.disconnected_players[player_id] = {
+                    "role": role,
+                    "deadline": deadline,
+                }
+                self.state = STATE_TEMPORARILY_DISCONNECTED
+                print(
+                    f"[DISCONNECT] Player {player_id} temporarily disconnected. "
+                    f"Holding state for {RECONNECT_GRACE_SECONDS}s..."
+                )
+                notice = build_opponent_disconnected(
+                    player_id,
+                    role,
+                    RECONNECT_GRACE_SECONDS,
+                )
+                for remaining_sock in self.player_socks:
+                    send_msg(remaining_sock, notice)
         else:
             self._remove_client(sock)
 
     # ------------------------------------------------------------------
-    # Forfeit helpers
+    # Score & Forfeit helpers
     # ------------------------------------------------------------------
 
-    def _forfeit_for_disconnect(self, disconnecting_sock: socket.socket) -> None:
-        """
-        Transition to GAME_OVER due to a client disconnect / EOF.
+    def _ensure_player_score(self, player_id: str) -> None:
+        """Initialize server-side score entry for *player_id* if absent."""
+        if player_id not in self.scores:
+            self.scores[player_id] = {
+                "wins": 0,
+                "losses": 0,
+                "draws": 0,
+                "forfeits": 0,
+            }
 
-        Sends LOSE_FORFEIT to the disconnecting player (best-effort) and
-        WIN_FORFEIT to the remaining player.
+    def _record_result(self, player_id: str | None, result: str) -> None:
+        """Update persistent server-side score for *player_id*."""
+        if not player_id:
+            return
+        self._ensure_player_score(player_id)
+        entry = self.scores[player_id]
+        if result == "WIN":
+            entry["wins"] += 1
+        elif result == "LOSE":
+            entry["losses"] += 1
+        elif result == "DRAW":
+            entry["draws"] += 1
+        elif result == "WIN_FORFEIT":
+            entry["wins"] += 1
+            entry["forfeits"] += 1
+        elif result == "LOSE_FORFEIT":
+            entry["losses"] += 1
+            entry["forfeits"] += 1
+
+    def _forfeit_for_disconnect(
+        self,
+        disconnecting_sock: socket.socket | None = None,
+    ) -> None:
+        """
+        Transition to GAME_OVER due to a graceful disconnect or expired grace
+        period.
+
+        Sends LOSE_FORFEIT to the disconnecting player (if still connected)
+        and WIN_FORFEIT to the remaining player.
         """
         self.state = STATE_GAME_OVER
-        # Best-effort notification to the disconnecting client
-        send_msg(disconnecting_sock, build_game_over("LOSE_FORFEIT"))
+        if disconnecting_sock is not None and disconnecting_sock in self.clients:
+            # Best-effort notification to the disconnecting client
+            send_msg(disconnecting_sock, build_game_over("LOSE_FORFEIT"))
+            self._record_result(
+                self.clients[disconnecting_sock].get("player_id"),
+                "LOSE_FORFEIT",
+            )
+
+        for pid in self.disconnected_players:
+            self._record_result(pid, "LOSE_FORFEIT")
 
         for s in self.player_socks:
             if s is not disconnecting_sock:
                 send_msg(s, build_game_over("WIN_FORFEIT"))
+                self._record_result(
+                    self.clients[s].get("player_id"),
+                    "WIN_FORFEIT",
+                )
 
         self._cleanup()
+
+    def _check_disconnect_grace_timeout(self) -> None:
+        """
+        Check whether any temporarily disconnected player exceeded the
+        60-second reconnect grace period. Triggers forfeit if expired.
+        """
+        now = time.time()
+        for pid, info in self.disconnected_players.items():
+            if now > info["deadline"]:
+                print(
+                    f"[STATE] Reconnect grace period expired for '{pid}' "
+                    f"({info['role']})."
+                )
+                self._forfeit_for_disconnect(None)
+                return
 
     def _check_turn_timeout(self) -> None:
         """
@@ -560,8 +693,16 @@ class TicTacToeServer:
 
             if active_sock:
                 send_msg(active_sock, build_game_over("LOSE_FORFEIT"))
+                self._record_result(
+                    self.clients[active_sock].get("player_id"),
+                    "LOSE_FORFEIT",
+                )
             if waiting_sock:
                 send_msg(waiting_sock, build_game_over("WIN_FORFEIT"))
+                self._record_result(
+                    self.clients[waiting_sock].get("player_id"),
+                    "WIN_FORFEIT",
+                )
 
             self._cleanup()
 
@@ -579,10 +720,13 @@ class TicTacToeServer:
 
         for s in self.player_socks:
             role = self.clients[s]["role"]
+            pid = self.clients[s].get("player_id")
             if role == winner_role:
                 send_msg(s, build_game_over("WIN"))
+                self._record_result(pid, "WIN")
             else:
                 send_msg(s, build_game_over("LOSE"))
+                self._record_result(pid, "LOSE")
 
         self._cleanup()
 
@@ -593,6 +737,7 @@ class TicTacToeServer:
 
         for s in self.player_socks:
             send_msg(s, build_game_over("DRAW"))
+            self._record_result(self.clients[s].get("player_id"), "DRAW")
 
         self._cleanup()
 
@@ -617,11 +762,12 @@ class TicTacToeServer:
         for s in list(self.clients.keys()):
             self._remove_client(s)
 
-        # Reset shared game state
+        # Reset shared game state (self.scores is preserved across matches)
         self.board = make_board()
         self.active_turn = "O"
         self.turn_start_time = 0.0
         self.player_socks = []
+        self.disconnected_players = {}
 
         self.state = STATE_WAITING_FOR_PLAYERS
         print("[STATE] Reset complete. Waiting for new players.")
