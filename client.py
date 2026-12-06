@@ -488,7 +488,7 @@ class TicTacToeClient:
 
     def _on_message(self, msg: dict) -> None:
         """Route an incoming server message to the appropriate handler."""
-        msg_type = msg.get("msg_type")
+        msg_type = msg.get("msg_type") or msg.get("type")
 
         if msg_type == "LOBBY_WAIT":
             self._on_lobby_wait(msg)
@@ -496,6 +496,10 @@ class TicTacToeClient:
             self._on_game_start(msg)
         elif msg_type == "STATE_UPDATE":
             self._on_state_update(msg)
+        elif msg_type == "STATE_RESUME":
+            self._on_state_resume(msg)
+        elif msg_type == "OPPONENT_DISCONNECTED":
+            self._on_opponent_disconnected(msg)
         elif msg_type == "ERROR":
             self._on_error(msg)
         elif msg_type == "GAME_OVER":
@@ -569,6 +573,55 @@ class TicTacToeClient:
         print(render_board(self.board))
         print()
         self._print_turn_status()
+
+    def _on_state_resume(self, msg: dict) -> None:
+        """
+        Handle STATE_RESUME: restore board, scores, role, and active turn,
+        then re-render the match state and prompt if it is our turn.
+        """
+        board = msg.get("board")
+        if isinstance(board, list) and len(board) == 3:
+            self.board = [row[:] for row in board]
+
+        role = msg.get("role")
+        if role:
+            self.my_role = role
+        else:
+            players = msg.get("players", {})
+            for r, pid in players.items():
+                if pid == self.player_id:
+                    self.my_role = r
+                    break
+
+        active_turn = msg.get("active_turn")
+        if active_turn:
+            self.current_turn = active_turn
+
+        scores = msg.get("scores", {})
+        player_scores = scores.get(self.player_id)
+        if isinstance(player_scores, dict):
+            self.wins = player_scores.get("wins", self.wins)
+            self.losses = player_scores.get("losses", self.losses)
+            self.draws = player_scores.get("draws", self.draws)
+            self.forfeits = player_scores.get("forfeits", self.forfeits)
+
+        self.game_active = True
+        self.game_over = False
+
+        clear_screen()
+        self._print_dashboard_header()
+        status = msg.get("message") or "Reconnected! Resuming game state..."
+        print(f"[INFO] {status}")
+        print(render_board(self.board))
+        print()
+        self._print_turn_status()
+
+    def _on_opponent_disconnected(self, msg: dict) -> None:
+        """Display opponent temporary-disconnect notice without ending match."""
+        notice = msg.get("message") or (
+            "Opponent disconnected. Waiting for reconnection..."
+        )
+        print(f"\n[WAIT] {notice}")
 
     def _on_error(self, msg: dict) -> None:
         """Display a human-readable error message (3.2.5)."""
@@ -695,6 +748,15 @@ def parse_args() -> argparse.Namespace:
         metavar="PORT",
         help="Server port (1024-65535).",
     )
+    parser.add_argument(
+        "-n",
+        "--name",
+        "--player-id",
+        dest="name",
+        default=None,
+        metavar="NAME",
+        help="Optional player ID / gamer tag (skips interactive prompt).",
+    )
     args = parser.parse_args()
 
     # Port range validation
@@ -742,16 +804,19 @@ def main() -> None:
         print(f"[ERROR] Could not connect to {args.hostname}:{args.port} - {e}")
         sys.exit(1)
 
-    # --- Prompt for player ID (3.2.1) ---
-    try:
-        player_id = input(
-            "Enter your gamer tag (alphanumeric, leave blank for 'Player'): "
-        ).strip()
-    except (EOFError, KeyboardInterrupt):
-        player_id = ""
+    # --- Prompt for player ID (3.2.1 / Sprint 5) ---
+    if args.name and args.name.strip():
+        player_id = args.name.strip()
+    else:
+        try:
+            player_id = input(
+                "Enter your gamer tag (alphanumeric, leave blank for 'Player'): "
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            player_id = ""
 
-    if not player_id:
-        player_id = "Player"
+        if not player_id:
+            player_id = "Player"
 
     # --- Start the game client session ---
     client = TicTacToeClient(player_id, args.hostname, args.port, initial_sock=sock)
