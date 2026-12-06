@@ -47,12 +47,14 @@ The client resolves the server hostname via DNS (`socket.gethostbyname()`), conn
 | `-i <HOST>` | `--hostname <HOST>` | **Yes** | Server DNS hostname (e.g., `server.smith.edu`, `localhost`) or IPv4 address. |
 | `-p <PORT>` | `--port <PORT>` | **Yes** | Server TCP port (must be an integer in range `1024`–`65535`). |
 | `-n <NAME>` | `--name <NAME>` / `--player-id <NAME>` | No | Optional player ID / gamer tag. Skips the interactive prompt and enables fast reconnection. |
+| — | `--no-clear` | No | Disables terminal screen clearing between board renders so scrollback history remains visible. |
 
 **Syntax:**
 ```bash
 python3 client.py -h
 python3 client.py -i <server_hostname_or_ip> -p <port>
 python3 client.py -i <server_hostname_or_ip> -p <port> --name <player_id>
+python3 client.py -i <server_hostname_or_ip> -p <port> --name <player_id> --no-clear
 ```
 
 ---
@@ -75,6 +77,11 @@ python3 client.py -i localhost -p 8080 --name Alice
 **Terminal 3 — Launch Player 2 (Assigned Role `X`, Goes Second):**
 ```bash
 python3 client.py -i localhost -p 8080 --name Bob
+```
+
+**Keeping Terminal Scrollback Visible (`--no-clear`):**
+```bash
+python3 client.py -i localhost -p 8080 --name Alice --no-clear
 ```
 
 ---

@@ -190,6 +190,7 @@ class TestStatefulReconnect(unittest.TestCase):
             self.assertEqual(go2["result"], "LOSE")
 
             # Verify server-side score tracking persisted
+            time.sleep(0.05)
             self.assertEqual(self.srv.scores["Alice"]["wins"], 1)
             self.assertEqual(self.srv.scores["Bob"]["losses"], 1)
             c1_new.close()

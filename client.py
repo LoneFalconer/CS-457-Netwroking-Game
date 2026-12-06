@@ -179,11 +179,13 @@ class TicTacToeClient:
         host: str,
         port: int,
         initial_sock: socket.socket | None = None,
+        no_clear: bool = False,
     ) -> None:
         self.player_id = player_id
         self.current_host = host
         self.current_port = port
         self.sock = initial_sock
+        self.no_clear = no_clear
 
         # Cumulative session score tracker (3.1 & QOL Section 3)
         self.wins = 0
@@ -541,7 +543,7 @@ class TicTacToeClient:
         self.game_active = True
         self.game_over = False
 
-        clear_screen()
+        self._clear_screen()
         self._print_dashboard_header()
         print(render_board(self.board))
         print()
@@ -568,7 +570,7 @@ class TicTacToeClient:
         # Flip active turn (O <-> X)
         self.current_turn = "X" if self.current_turn == "O" else "O"
 
-        clear_screen()
+        self._clear_screen()
         self._print_dashboard_header()
         print(render_board(self.board))
         print()
@@ -608,7 +610,7 @@ class TicTacToeClient:
         self.game_active = True
         self.game_over = False
 
-        clear_screen()
+        self._clear_screen()
         self._print_dashboard_header()
         status = msg.get("message") or "Reconnected! Resuming game state..."
         print(f"[INFO] {status}")
@@ -681,6 +683,11 @@ class TicTacToeClient:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _clear_screen(self) -> None:
+        """Clear the terminal screen unless --no-clear is enabled."""
+        if not self.no_clear:
+            clear_screen()
 
     def _print_turn_status(self) -> None:
         """Print whose turn it is and prompt for input if it's the user's turn."""
@@ -771,6 +778,12 @@ def parse_args() -> argparse.Namespace:
         metavar="NAME",
         help="Optional player ID / gamer tag (skips interactive prompt).",
     )
+    parser.add_argument(
+        "--no-clear",
+        action="store_true",
+        default=False,
+        help="Disable terminal screen clearing between board renders.",
+    )
     args = parser.parse_args()
 
     # Port range validation
@@ -833,7 +846,13 @@ def main() -> None:
             player_id = "Player"
 
     # --- Start the game client session ---
-    client = TicTacToeClient(player_id, args.hostname, args.port, initial_sock=sock)
+    client = TicTacToeClient(
+        player_id,
+        args.hostname,
+        args.port,
+        initial_sock=sock,
+        no_clear=args.no_clear,
+    )
     try:
         client.start_session()
     except KeyboardInterrupt:
