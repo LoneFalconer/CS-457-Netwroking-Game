@@ -99,6 +99,33 @@ def build_opponent_disconnected(
     }
 
 
+def build_state_resume(
+    board: list[list[str]],
+    scores: dict[str, dict[str, int]],
+    active_turn: str,
+    players: dict[str, str],
+    role: str,
+    message: str,
+) -> dict:
+    """
+    Build a STATE_RESUME message for reconnecting and resuming players.
+
+    Contains the preserved 3x3 board, persistent scores, active turn,
+    player role-to-ID mapping, recipient role, and status message.
+    """
+    return {
+        "msg_type": "STATE_RESUME",
+        "type": "STATE_RESUME",
+        "board": board,
+        "scores": scores,
+        "active_turn": active_turn,
+        "players": players,
+        "role": role,
+        "message": message,
+        "timestamp": _ts(),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Network Helpers
 # ---------------------------------------------------------------------------
@@ -382,8 +409,17 @@ class TicTacToeServer:
         player_id = msg["player_id"]
 
         if self.state != STATE_WAITING_FOR_PLAYERS:
-            # Match is already active - reject extra connections (2.3.3)
+            # Check if this is a temporarily disconnected player reconnecting
+            if (
+                self.state == STATE_TEMPORARILY_DISCONNECTED
+                and player_id in self.disconnected_players
+            ):
+                self._resume_disconnected_player(sock, player_id)
+                return
+
+            # Match is already active and player_id does not match - reject
             print(f"[CONNECT] Rejecting extra CONNECT from {player_id!r} (game active).")
+            send_msg(sock, build_error(ERR_MALFORMED))
             return
 
         # Already registered this socket (duplicate CONNECT) - ignore
@@ -407,6 +443,50 @@ class TicTacToeServer:
             self.player_socks.append(sock)
             print(f"[CONNECT] Player 2 '{player_id}' connected (role X). Starting game.")
             self._start_game()
+
+    def _resume_disconnected_player(
+        self,
+        sock: socket.socket,
+        player_id: str,
+    ) -> None:
+        """
+        Re-bind a returning player's new socket to their preserved match slot,
+        clear their grace timer, restore PLAYER_TURN, and emit STATE_RESUME.
+        """
+        entry = self.disconnected_players.pop(player_id)
+        role = entry["role"]
+
+        self.clients[sock]["player_id"] = player_id
+        self.clients[sock]["role"] = role
+
+        # Preserve O-first, X-second ordering in player_socks
+        if role == "O":
+            self.player_socks.insert(0, sock)
+        else:
+            self.player_socks.append(sock)
+
+        self.state = STATE_PLAYER_TURN
+        self.turn_start_time = time.time()
+
+        print(f"[RECONNECT] Player {player_id} reconnected. Resuming match...")
+
+        players_map = {
+            self.clients[s]["role"]: self.clients[s]["player_id"]
+            for s in self.player_socks
+        }
+        status_msg = f"Player '{player_id}' ({role}) reconnected. Resuming match..."
+
+        for s in self.player_socks:
+            recipient_role = self.clients[s]["role"]
+            resume_msg = build_state_resume(
+                board=self.board,
+                scores=self.scores,
+                active_turn=self.active_turn,
+                players=players_map,
+                role=recipient_role,
+                message=status_msg,
+            )
+            send_msg(s, resume_msg)
 
     # ------------------------------------------------------------------
     # FSM: GAME_START -> PLAYER_TURN
